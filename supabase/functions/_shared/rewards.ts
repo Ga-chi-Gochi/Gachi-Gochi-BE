@@ -28,6 +28,17 @@ export const BONGGING_DAILY_ATTEMPT_LIMIT = 20;
 // 이 확신도(0~100) 미만인 품목은 쓰레기로 치지 않는다. 앱 기준(거르지 않음)에 맞춰 0
 export const BONGGING_MIN_CONFIDENCE = 0;
 
+// 봉그깅 비슷한 사진 (인지 해시, _shared/image-hash.ts)
+// 지문 한 쌍이라도 dHash 거리 ≤ MAX_DHASH 그리고 pHash 거리 ≤ MAX_PHASH 이면 "비슷한 사진"으로 본다.
+// 숫자를 키우면 더 많이 잡고(다른 사진을 잘못 잡을 위험도 커짐), 줄이면 덜 잡는다. 시험: tests/image-hash-eval.ts
+// 2026-12-01 시험(사진 46장 · 1,863쌍): 5/8 에서 다시 저장·축소·필터·회전·캡처·가장자리 자르기를 대부분 잡고,
+// 다른 사진·같은 장소에서 다시 찍은 사진·쓰레기가 크게(25% 이상) 바뀐 사진은 하나도 잡지 않았다.
+// 구도가 완전히 같고 작은 부분(5~10%)만 바뀐 사진은 스티커 붙인 사진과 구별되지 않아 같이 잡힌다 → 처음에는 표시만.
+export const BONGGING_SIMILAR_MAX_DHASH = 5;
+export const BONGGING_SIMILAR_MAX_PHASH = 8;
+// 비슷한 사진일 때: 'flag' = 인증은 그대로 하고 기록에 표시만, 'block' = DUPLICATE_IMAGE 로 막기
+export const BONGGING_SIMILAR_ACTION: 'flag' | 'block' = 'flag';
+
 // 탐험 (FE constants/explore.ts: 하루 3번, 지금은 테스트용 3초)
 export const EXPLORE_DAILY_LIMIT = 3;
 export const EXPLORE_DURATION_MS = 3 * 1000;

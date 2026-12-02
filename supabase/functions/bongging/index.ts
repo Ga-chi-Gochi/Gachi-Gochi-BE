@@ -4,19 +4,24 @@
 //     capturedAt (선택, ISO 시각) · locationSource (선택, exif|device|none) · latitude · longitude (선택)
 //   GET  /functions/v1/bongging/today            → 오늘 성공·시도 횟수
 //
-// 순서: 같은 사진인지 → 오늘 횟수 → Gemini 판별 → 사진 저장 → 기록 저장 → 성공이면 보상 지급
+// 순서: 같은 파일인지(SHA-256, 모든 사용자) → 오늘 횟수 → 비슷한 사진인지(인지 해시) → Gemini 판별
+//       → 사진 저장 → 기록 저장 → 성공이면 보상 지급
 //
 // 테스트용: 비밀값 ALLOW_MOCK=1 일 때만 헤더 X-Mock-Result(success|failure|duplicate|limit|ai_down)로
 // Gemini와 DB 없이 정해진 응답을 받을 수 있다. 이때는 아무것도 저장하지 않고 보상도 주지 않는다.
 import { fail, ok, subPath, todayKst } from '../_shared/http.ts';
 import { admin, serveWithUser } from '../_shared/supabase.ts';
 import { AiUnavailableError, geminiModel, recognizeTrash, type TrashItem } from '../_shared/gemini.ts';
+import { hashImage, type ImageHashes } from '../_shared/image-hash.ts';
 import {
   BONGGING_DAILY_ATTEMPT_LIMIT,
   BONGGING_DAILY_LIMIT,
   BONGGING_GROWTH_PER_TRASH,
   BONGGING_MAX_TRASH_PER_PHOTO,
   BONGGING_MIN_CONFIDENCE,
+  BONGGING_SIMILAR_ACTION,
+  BONGGING_SIMILAR_MAX_DHASH,
+  BONGGING_SIMILAR_MAX_PHASH,
   BONGGING_XP_PER_TRASH,
 } from '../_shared/rewards.ts';
 
@@ -66,6 +71,32 @@ function verify(allItems: TrashItem[]) {
 async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// 사진 지문 계산. 실패해도 인증은 계속한다(같은 파일 확인은 SHA-256으로 이미 했다).
+function safeHash(bytes: Uint8Array, mimeType: string): ImageHashes | null {
+  try {
+    return hashImage(bytes, mimeType);
+  } catch (error) {
+    console.error('[bongging] image hash failed:', error);
+    return null;
+  }
+}
+
+// 이전 인증 사진 중 생김새가 비슷한 것 (모든 사용자)
+async function findSimilar(hashes: ImageHashes) {
+  const { data, error } = await admin.rpc('find_similar_bongging', {
+    // 64비트 값은 JSON 숫자로 보내면 끝자리가 깨지므로 글자로 보낸다
+    p_dhash: hashes.query.map((h) => h.dhash.toString()),
+    p_phash: hashes.query.map((h) => h.phash.toString()),
+    p_max_dhash: BONGGING_SIMILAR_MAX_DHASH,
+    p_max_phash: BONGGING_SIMILAR_MAX_PHASH,
+  });
+  if (error) throw error;
+  const row = (data ?? [])[0] as
+    | { id: string; user_id: string; dhash_distance: number; phash_distance: number }
+    | undefined;
+  return row ?? null;
 }
 
 function optionalNumber(value: FormDataEntryValue | null, min: number, max: number): number | null | undefined {
@@ -164,15 +195,14 @@ serveWithUser(async (req, user) => {
   const bytes = new Uint8Array(await image.arrayBuffer());
   const imageSha256 = await sha256Hex(bytes);
 
-  // 1) 같은 사진
+  // 1) 같은 파일 (다른 사용자가 이미 쓴 파일도 막는다)
   const { data: duplicate, error: dupError } = await admin
     .from('bongging_certifications')
     .select('id')
-    .eq('user_id', user.id)
     .eq('image_sha256', imageSha256)
-    .maybeSingle();
+    .limit(1);
   if (dupError) throw dupError;
-  if (duplicate) return fail('DUPLICATE_IMAGE');
+  if (duplicate.length > 0) return fail('DUPLICATE_IMAGE');
 
   // 2) 오늘 횟수
   const today = todayKst();
@@ -184,7 +214,15 @@ serveWithUser(async (req, user) => {
     return fail('DAILY_LIMIT_EXCEEDED', { limit: BONGGING_DAILY_ATTEMPT_LIMIT, kind: 'attempt' });
   }
 
-  // 3) Gemini 판별
+  // 3) 비슷한 사진 (다시 저장·축소·캡처·회전한 사진). 처음에는 표시만 하고, rewards.ts 에서 막기로 바꿀 수 있다
+  const hashes = safeHash(bytes, image.type);
+  const similar = hashes ? await findSimilar(hashes) : null;
+  if (similar) {
+    console.log('[bongging] similar photo:', similar.id, similar.dhash_distance, similar.phash_distance);
+    if (BONGGING_SIMILAR_ACTION === 'block') return fail('DUPLICATE_IMAGE', { similar: true });
+  }
+
+  // 4) Gemini 판별
   let found: TrashItem[];
   try {
     found = await recognizeTrash(bytes, image.type);
@@ -197,7 +235,7 @@ serveWithUser(async (req, user) => {
   }
   const result = verify(found);
 
-  // 4) 사진 저장 (실패해도 인증은 계속한다)
+  // 5) 사진 저장 (실패해도 인증은 계속한다)
   const certificationId = crypto.randomUUID();
   const imagePath = `${user.id}/${certificationId}.${extension}`;
   const { error: uploadError } = await admin.storage
@@ -205,7 +243,7 @@ serveWithUser(async (req, user) => {
     .upload(imagePath, bytes, { contentType: image.type, upsert: false });
   if (uploadError) console.error('[bongging] photo upload failed:', uploadError.message);
 
-  // 5) 기록 저장
+  // 6) 기록 저장
   const receivedAt = new Date().toISOString();
   const { error: insertError } = await admin.from('bongging_certifications').insert({
     id: certificationId,
@@ -218,6 +256,11 @@ serveWithUser(async (req, user) => {
     location_source: locationSource,
     image_path: uploadError ? null : imagePath,
     image_sha256: imageSha256,
+    dhashes: hashes?.stored.map((h) => h.dhash.toString()) ?? null,
+    phashes: hashes?.stored.map((h) => h.phash.toString()) ?? null,
+    similar_to: similar?.id ?? null,
+    similar_dhash: similar?.dhash_distance ?? null,
+    similar_phash: similar?.phash_distance ?? null,
     status: result.status,
     items: result.items,
     xp: result.xp,
@@ -230,7 +273,7 @@ serveWithUser(async (req, user) => {
     throw insertError;
   }
 
-  // 6) 보상
+  // 7) 보상
   let stats = null;
   if (result.status === 'success') {
     const { data, error } = await admin.rpc('add_user_stats', {

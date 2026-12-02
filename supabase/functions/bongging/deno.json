@@ -1,6 +1,8 @@
 {
   "imports": {
     "@supabase/supabase-js": "npm:@supabase/supabase-js@2",
-    "@std/encoding/": "jsr:/@std/encoding@^1/"
+    "@std/encoding/": "jsr:/@std/encoding@^1/",
+    "jpeg-js": "npm:jpeg-js@0.4.4",
+    "fast-png": "npm:fast-png@6.3.0"
   }
 }
